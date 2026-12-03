@@ -118,6 +118,7 @@ async def create_deploy_template(
         previous_deploy_file_queues=queues,
         deploy_ws_paths=[ws.parent for ws in selected_ws_paths],
         interactive=interactive,
+        previous_ws_ids={ws["id"] for ws in workspaces or []},
     )
     deploy_file_object[settings.DEPLOY_KEY_QUEUES] = deploy_file_queues
 

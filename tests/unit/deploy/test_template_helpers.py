@@ -1,10 +1,13 @@
 """Tests for deploy/subcommands/template/helpers.py — pure helpers only."""
 
 from copy import deepcopy
+from unittest.mock import AsyncMock, MagicMock
 
+import click
 import pytest
 from anyio import Path
 
+from deployment_manager.commands.deploy.subcommands.template import helpers as template_helpers
 from deployment_manager.commands.deploy.subcommands.template.helpers import (
     DEFAULT_TARGETS,
     AttributeOverride,
@@ -29,7 +32,9 @@ from deployment_manager.commands.deploy.subcommands.template.helpers import (
     find_ws_paths_for_dir,
     get_email_templates_from_user,
     get_labels_from_user,
+    get_queues_from_user,
     get_rule_dependency_objects,
+    get_workspaces_from_user,
     prepare_choices,
     prepare_deploy_file_objects,
     prepare_email_template_deploy_file_objects,
@@ -591,6 +596,92 @@ class TestGetEmailTemplatesFromUser:
             rule_required_ids={},
         )
         assert "included_by_rules" not in result[0]
+
+
+@pytest.mark.asyncio
+class TestUpdateOffersNewWorkspacesAndQueues:
+    """Non-interactive update opens the picker only when the source has objects not in the deploy file."""
+
+    async def _write_ws(self, base: Path, ws_id: int, queue_ids: list[int]):
+        ws_dir = base / "workspaces" / f"WS_[{ws_id}]"
+        await write_object_to_json(ws_dir / "workspace.json", {"id": ws_id, "name": f"WS{ws_id}"})
+        for queue_id in queue_ids:
+            await write_object_to_json(
+                ws_dir / "queues" / f"Q_[{queue_id}]" / "queue.json",
+                {"id": queue_id, "name": f"Q{queue_id}", "workspace": f"https://api/v1/workspaces/{ws_id}"},
+            )
+        return ws_dir
+
+    @pytest.fixture
+    def checkbox(self, monkeypatch):
+        """Fake questionary.checkbox; answers with whatever the test sets on ask_async.return_value."""
+        prompt = MagicMock(ask_async=AsyncMock(return_value=[]))
+        fake = MagicMock(return_value=prompt)
+        monkeypatch.setattr(template_helpers.questionary, "checkbox", fake)
+        monkeypatch.setattr(template_helpers, "get_schema_for_queue", AsyncMock())
+        monkeypatch.setattr(template_helpers, "get_inbox_for_queue", AsyncMock())
+        return fake
+
+    @staticmethod
+    def _checked(checkbox) -> dict:
+        return {choice.value["id"]: choice.checked for choice in checkbox.call_args.kwargs["choices"]}
+
+    async def test_no_new_workspaces_skips_picker(self, tmp_path, checkbox):
+        await self._write_ws(tmp_path, 1, [])
+        result, _ = await get_workspaces_from_user(
+            source_path=tmp_path, interactive=False, previous_deploy_file_workspaces=[{"id": 1, "name": "WS1"}]
+        )
+        checkbox.assert_not_called()
+        assert [ws["id"] for ws in result] == [1]
+
+    async def test_new_workspace_opens_picker_with_previous_selection_checked(self, tmp_path, checkbox):
+        await self._write_ws(tmp_path, 1, [])
+        await self._write_ws(tmp_path, 2, [])
+        await get_workspaces_from_user(
+            source_path=tmp_path, interactive=False, previous_deploy_file_workspaces=[{"id": 1, "name": "WS1"}]
+        )
+        assert self._checked(checkbox) == {1: True, 2: False}
+
+    async def test_cancelled_picker_aborts(self, tmp_path, checkbox):
+        await self._write_ws(tmp_path, 1, [])
+        await self._write_ws(tmp_path, 2, [])
+        checkbox.return_value.ask_async.return_value = None
+        with pytest.raises(click.Abort):
+            await get_workspaces_from_user(
+                source_path=tmp_path, interactive=False, previous_deploy_file_workspaces=[{"id": 1, "name": "WS1"}]
+            )
+
+    async def test_no_new_queues_skips_picker(self, tmp_path, checkbox):
+        ws_dir = await self._write_ws(tmp_path, 1, [10])
+        result, _ = await get_queues_from_user(
+            deploy_ws_paths=[ws_dir],
+            interactive=False,
+            previous_deploy_file_queues=[{"id": 10, "name": "Q10"}],
+            previous_ws_ids={1},
+        )
+        checkbox.assert_not_called()
+        assert [queue["id"] for queue in result] == [10]
+
+    async def test_new_queue_in_known_workspace_is_unchecked(self, tmp_path, checkbox):
+        ws_dir = await self._write_ws(tmp_path, 1, [10, 11])
+        await get_queues_from_user(
+            deploy_ws_paths=[ws_dir],
+            interactive=False,
+            previous_deploy_file_queues=[{"id": 10, "name": "Q10"}],
+            previous_ws_ids={1},
+        )
+        assert self._checked(checkbox) == {10: True, 11: False}
+
+    async def test_queues_of_new_workspace_are_preselected(self, tmp_path, checkbox):
+        ws1 = await self._write_ws(tmp_path, 1, [10])
+        ws2 = await self._write_ws(tmp_path, 2, [20, 21])
+        await get_queues_from_user(
+            deploy_ws_paths=[ws1, ws2],
+            interactive=False,
+            previous_deploy_file_queues=[{"id": 10, "name": "Q10"}],
+            previous_ws_ids={1},
+        )
+        assert self._checked(checkbox) == {10: True, 20: True, 21: True}
 
 
 @pytest.mark.asyncio
