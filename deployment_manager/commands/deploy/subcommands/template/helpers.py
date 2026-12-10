@@ -2,6 +2,7 @@ from copy import deepcopy
 from itertools import zip_longest
 from typing import Any
 
+import click
 import questionary
 from anyio import Path
 from pydantic import BaseModel
@@ -12,7 +13,7 @@ from deployment_manager.commands.deploy.subcommands.run.deploy_objects.email_tem
     NON_CREATABLE_EMAIL_TEMPLATE_TYPES,
 )
 from deployment_manager.common.read_write import read_object_from_json, read_prd_project_config
-from deployment_manager.utils.consts import display_error, display_warning, settings
+from deployment_manager.utils.consts import display_error, display_info, display_warning, settings
 from deployment_manager.utils.functions import (
     extract_id_from_url,
     find_all_hook_paths_in_destination,
@@ -100,6 +101,24 @@ async def prepare_choices(
         choices.append(choice)
 
     return sorted(choices, key=lambda choice: choice.value["id"])
+
+
+def report_new_choices(choices: list[questionary.Choice], selected_ids: list, object_type: str) -> bool:
+    """On update, tell the user which source objects are not in the deploy file yet."""
+    if not selected_ids:
+        return False
+    new_titles = [choice.title for choice in choices if choice.value["id"] not in selected_ids]
+    if new_titles:
+        display_info(f"Found {object_type} not in the deploy file: {', '.join(new_titles)}")
+    return bool(new_titles)
+
+
+async def ask_checkbox(message: str, choices: list[questionary.Choice]) -> list:
+    """Checkbox prompt that aborts cleanly on Ctrl+C (questionary returns None)."""
+    selected = await questionary.checkbox(message, choices=choices).ask_async()
+    if selected is None:
+        raise click.Abort()
+    return selected
 
 
 async def get_dir_from_user(project_path: Path, type: str, config: dict, default: str = None):
@@ -368,8 +387,9 @@ async def get_workspaces_from_user(
         preselected_ids=selected_ws_ids,
     )
     deploy_file_workspaces = [ws.value for ws in ws_choices if ws.checked]
-    if interactive or not selected_ws_ids:
-        deploy_file_workspaces = await questionary.checkbox("Select workspaces:", choices=ws_choices).ask_async()
+    has_new_ws = report_new_choices(ws_choices, selected_ws_ids, "workspaces")
+    if interactive or not selected_ws_ids or has_new_ws:
+        deploy_file_workspaces = await ask_checkbox("Select workspaces:", ws_choices)
 
     return prepare_deploy_file_objects(
         objects=deploy_file_workspaces,
@@ -381,6 +401,7 @@ async def get_queues_from_user(
     deploy_ws_paths: list[dict],
     interactive: bool,
     previous_deploy_file_queues: list[dict] = None,
+    previous_ws_ids: set = None,
 ):
     if not previous_deploy_file_queues:
         previous_deploy_file_queues = []
@@ -397,11 +418,15 @@ async def get_queues_from_user(
         preselected_ids=selected_queue_ids,
         preselect_all=len(selected_queue_ids) == 0,
     )
+    # On update, preselect all queues of workspaces that are new in the deploy file
+    if selected_queue_ids and previous_ws_ids is not None:
+        for choice in queue_choices:
+            if extract_id_from_url(choice.value.get("workspace", "")) not in previous_ws_ids:
+                choice.checked = True
     deploy_file_queues = [queue.value for queue in queue_choices if queue.checked]
-    if interactive or not selected_queue_ids:
-        deploy_file_queues = await questionary.checkbox(
-            "Modify selection of the queues or just continue:", choices=queue_choices
-        ).ask_async()
+    has_new_queues = report_new_choices(queue_choices, selected_queue_ids, "queues")
+    if interactive or not selected_queue_ids or has_new_queues:
+        deploy_file_queues = await ask_checkbox("Modify selection of the queues or just continue:", queue_choices)
 
     selected_queues = deploy_file_queues
     deploy_file_queues = prepare_deploy_file_objects(
